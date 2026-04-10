@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShowerBot SB-2 — Interactive Design</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; background: #fff; }
+    #root { min-height: 100vh; }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+// ─── Engineering Constants ───────────────────────────────────────────
+const ENG = {
+  flowRate_LPM: 9.5,
+  turbineEfficiency: 0.48,
+  waterPressure_kPa: 275,
+  turbineOutput_W: 6.5,
+  accumulatorCapacity_mL: 250,
+  accumulatorPressure_kPa: 275,
+  solenoidPower_W: 0.3,
+  batteryCapacity_Wh: 12,
+  batteryVoltage: 7.4,
+  batteryCells: "2S1P 18650",
+  chargeCycles: 800,
+  reservoirCapacity_mL: 500,
+  sprayRate_mL_min: 20,
+  cleaningDuration_min: 4,
+  nozzleZones: 6,
+  radio: "BLE 5.0 + Matter over Thread",
+  mcuChip: "ESP32-C6",
+  weight_g: 310,
+  dimensions: "12cm dia \u00d7 10cm tall",
+  ipRating: "IPX7",
+  threadSize: '\u00bd" NPT',
+};
+
+const avgShowerMin = 8;
+const energyPerShower = (ENG.turbineOutput_W * avgShowerMin) / 60;
+
+const powerBudget = [
+  { subsystem: "Solenoid valves (spray)", active: 1.2, sleep: 0 },
+  { subsystem: "Venturi injector", active: 0, sleep: 0, note: "passive" },
+  { subsystem: "ESP32-C6 MCU + BLE", active: 0.35, sleep: 0.00005 },
+  { subsystem: "Matter/Thread radio", active: 0.08, sleep: 0.0001 },
+  { subsystem: "Flow sensor", active: 0.01, sleep: 0.01 },
+  { subsystem: "Servo (nozzle aim)", active: 0.6, sleep: 0 },
+  { subsystem: "LED status ring", active: 0.15, sleep: 0.01 },
+];
+const totalActive = powerBudget.reduce((s, r) => s + r.active, 0);
+const totalSleep = powerBudget.reduce((s, r) => s + r.sleep, 0);
+const energyPerCycle = (totalActive * ENG.cleaningDuration_min) / 60;
+const netPerShower = energyPerShower - energyPerCycle;
+const cyclesPerCharge = Math.floor(ENG.batteryCapacity_Wh / energyPerCycle);
+
+const defaultZones = [
+  { id: 0, label: "Back Wall", angle: 0, enabled: true },
+  { id: 1, label: "Left Wall", angle: 60, enabled: true },
+  { id: 2, label: "Left Door", angle: 120, enabled: true },
+  { id: 3, label: "Door / Opening", angle: 180, enabled: false },
+  { id: 4, label: "Right Door", angle: 240, enabled: true },
+  { id: 5, label: "Right Wall", angle: 300, enabled: true },
+];
+
+const bom = [
+  { item: "Dual-nozzle Pelton turbine + BLDC generator", qty: 1, est: "$22" },
+  { item: "18650 Li-ion cells (2S1P pack)", qty: 2, est: "$8" },
+  { item: "BMS board (2S, 5A)", qty: 1, est: "$2" },
+  { item: "Buck-boost converter", qty: 1, est: "$3" },
+  { item: "ESP32-C6 module (BLE + Thread)", qty: 1, est: "$4" },
+  { item: "Pressure accumulator bladder (250mL)", qty: 1, est: "$5" },
+  { item: "Solenoid valves (micro, 6\u00d7)", qty: 6, est: "$18" },
+  { item: "Venturi injector", qty: 1, est: "$3" },
+  { item: "Micro servo (nozzle tilt)", qty: 2, est: "$4" },
+  { item: "Fan spray nozzles (6\u00d7)", qty: 6, est: "$6" },
+  { item: "Silicone reservoir bladder (500mL)", qty: 1, est: "$5" },
+  { item: "Capacitive level sensor", qty: 1, est: "$2" },
+  { item: "Flow sensor (YF-S201)", qty: 1, est: "$4" },
+  { item: "Brass quick-connect coupler", qty: 1, est: "$8" },
+  { item: "IPX7 enclosure (ABS, cylindrical)", qty: 1, est: "$7" },
+  { item: "RGB LED status ring", qty: 1, est: "$2" },
+  { item: "PCB, wiring, antenna", qty: 1, est: "$6" },
+];
+const totalBOM = bom.reduce((sum, b) => sum + parseFloat(b.est.replace("$", "")), 0);
+
+const cycleSteps = [
+  { phase: "Detect", duration: "~5s", desc: "Flow sensor detects shower has stopped. Starts configurable cooldown timer (default 10 min).", color: "#38bdf8" },
+  { phase: "Pressurize", duration: "~3s", desc: "Accumulator is already charged from shower flow. Solenoid test pulse confirms pressure.", color: "#22d3ee" },
+  { phase: "Spray Cycle", duration: "~3 min", desc: "Each enabled zone fires sequentially. Solenoid opens, venturi mixes descaler, 30s per zone.", color: "#4ade80" },
+  { phase: "Dwell", duration: "3 min", desc: "Agent sits on surfaces dissolving mineral deposits. No power draw.", color: "#facc15" },
+  { phase: "Rinse (optional)", duration: "~1 min", desc: "If configured, opens accumulator for a clean-water rinse pass through each zone.", color: "#a78bfa" },
+  { phase: "Sleep", duration: "Until next shower", desc: "MCU enters deep sleep (<50\u03bcA). Wakes on flow sensor interrupt.", color: "#64748b" },
+];
+
+function Tabs({ tabs, active, onChange }) {
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 16, borderBottom: "2px solid #e2e8f0" }}>
+      {tabs.map(t => (
+        <button key={t.id} onClick={() => onChange(t.id)} style={{
+          padding: "8px 14px", border: "none",
+          borderBottom: active === t.id ? "3px solid #3b82f6" : "3px solid transparent",
+          background: active === t.id ? "#eff6ff" : "transparent",
+          color: active === t.id ? "#1d4ed8" : "#64748b",
+          fontWeight: active === t.id ? 700 : 500, fontSize: 13, cursor: "pointer",
+          borderRadius: "6px 6px 0 0", transition: "all 0.15s",
+        }}>{t.label}</button>
+      ))}
+    </div>
+  );
+}
+
+function CrossSection({ activeComponent, onHover }) {
+  const hl = (id) => activeComponent === id;
+  const fill = (id, base, lit) => hl(id) ? lit : base;
+
+  return (
+    <svg viewBox="0 0 500 500" style={{ width: "100%", maxWidth: 480, display: "block", margin: "0 auto" }}>
+      <rect x="225" y="5" width="50" height="35" rx="4" fill="#475569" />
+      <text x="250" y="28" textAnchor="middle" fill="#fff" fontSize="10" fontWeight="600">SPIGOT</text>
+      <line x1="250" y1="40" x2="250" y2="60" stroke="#64748b" strokeWidth="2" strokeDasharray="4,2" />
+
+      <ellipse cx="250" cy="80" rx="100" ry="18" fill="#334155" opacity="0.3" />
+      <rect x="150" y="80" width="200" height="130" rx="0" fill="#1e293b" opacity="0.07" stroke="#3b82f6" strokeWidth="1.5" />
+      <ellipse cx="250" cy="210" rx="100" ry="18" fill="#334155" opacity="0.3" stroke="#3b82f6" strokeWidth="1" />
+      <text x="250" y="75" textAnchor="middle" fill="#3b82f6" fontSize="11" fontWeight="700" letterSpacing="1">ShowerBot SB-2</text>
+
+      <g onMouseEnter={() => onHover("coupler")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+        <rect x="228" y="55" width="44" height="28" rx="4" fill={fill("coupler", "#94a3b8", "#60a5fa")} />
+        <text x="250" y="73" textAnchor="middle" fill="#fff" fontSize="8" fontWeight="600">COUPLER</text>
+      </g>
+
+      <g onMouseEnter={() => onHover("turbine")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+        <rect x="165" y="92" width="72" height="38" rx="6" fill={fill("turbine", "#22d3ee", "#06b6d4")} opacity="0.9" />
+        <text x="201" y="108" textAnchor="middle" fill="#fff" fontSize="9" fontWeight="600">TURBINE</text>
+        <text x="201" y="121" textAnchor="middle" fill="#fff" fontSize="7">{ENG.turbineOutput_W}W Pelton</text>
+      </g>
+
+      <g onMouseEnter={() => onHover("accumulator")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+        <rect x="263" y="92" width="72" height="38" rx="6" fill={fill("accumulator", "#38bdf8", "#0284c7")} opacity="0.9" />
+        <text x="299" y="108" textAnchor="middle" fill="#fff" fontSize="9" fontWeight="600">ACCUM.</text>
+        <text x="299" y="121" textAnchor="middle" fill="#fff" fontSize="7">{ENG.accumulatorCapacity_mL}mL</text>
+      </g>
+
+      <g onMouseEnter={() => onHover("battery")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+        <rect x="165" y="140" width="72" height="35" rx="6" fill={fill("battery", "#facc15", "#eab308")} opacity="0.9" />
+        <text x="201" y="155" textAnchor="middle" fill="#1e293b" fontSize="9" fontWeight="600">BATTERY</text>
+        <text x="201" y="167" textAnchor="middle" fill="#1e293b" fontSize="7">{ENG.batteryCapacity_Wh}Wh</text>
+      </g>
+
+      <g onMouseEnter={() => onHover("reservoir")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+        <rect x="263" y="140" width="72" height="35" rx="6" fill={fill("reservoir", "#4ade80", "#16a34a")} opacity="0.9" />
+        <text x="299" y="155" textAnchor="middle" fill="#fff" fontSize="9" fontWeight="600">RESERVOIR</text>
+        <text x="299" y="167" textAnchor="middle" fill="#fff" fontSize="7">{ENG.reservoirCapacity_mL}mL</text>
+      </g>
+
+      <g onMouseEnter={() => onHover("mcu")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+        <rect x="195" y="183" width="110" height="22" rx="4" fill={fill("mcu", "#a78bfa", "#7c3aed")} opacity="0.9" />
+        <text x="250" y="198" textAnchor="middle" fill="#fff" fontSize="8" fontWeight="600">ESP32-C6  \u00b7  BLE + Matter</text>
+      </g>
+
+      {[0, 60, 120, 180, 240, 300].map((angle, i) => {
+        const r = 130;
+        const rad = (angle - 90) * Math.PI / 180;
+        const cx = 250 + r * Math.cos(rad);
+        const cy = 310 + r * Math.sin(rad) * 0.55;
+        const zone = defaultZones[i];
+        return (
+          <g key={i} onMouseEnter={() => onHover("nozzles")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }}>
+            <circle cx={cx} cy={cy} r={12}
+              fill={zone.enabled ? fill("nozzles", "#3b82f6", "#1d4ed8") : "#cbd5e1"}
+              opacity={zone.enabled ? 0.9 : 0.5} />
+            <text x={cx} y={cy + 3} textAnchor="middle" fill="#fff" fontSize="7" fontWeight="600">
+              {zone.enabled ? `Z${i + 1}` : "OFF"}
+            </text>
+          </g>
+        );
+      })}
+
+      {defaultZones.filter(z => z.enabled).map((zone, i) => {
+        const r = 130;
+        const rad = (zone.angle - 90) * Math.PI / 180;
+        const cx = 250 + r * Math.cos(rad);
+        const cy = 310 + r * Math.sin(rad) * 0.55;
+        const ex = 250 + (r + 40) * Math.cos(rad);
+        const ey = 310 + (r + 40) * Math.sin(rad) * 0.55;
+        return <line key={i} x1={cx} y1={cy} x2={ex} y2={ey} stroke="#3b82f6" strokeWidth="1" strokeDasharray="3,3" opacity="0.4" />;
+      })}
+
+      <text x="250" y="310" textAnchor="middle" fill="#94a3b8" fontSize="9" fontStyle="italic">6-Zone Spray Ring</text>
+
+      <ellipse cx="250" cy="215" rx="105" ry="20" fill="none" stroke={fill("led", "#22d3ee", "#06b6d4")} strokeWidth="2" strokeDasharray="8,4"
+        onMouseEnter={() => onHover("led")} onMouseLeave={() => onHover(null)} style={{ cursor: "pointer" }} />
+
+      <text x="250" y="430" textAnchor="middle" fill="#64748b" fontSize="10" fontStyle="italic">
+        {ENG.dimensions}  \u00b7  {ENG.weight_g}g  \u00b7  {ENG.ipRating}
+      </text>
+      <text x="250" y="455" textAnchor="middle" fill="#94a3b8" fontSize="10">Hover any component for details</text>
+    </svg>
+  );
+}
+
+const componentDetails = {
+  coupler: {
+    title: "Quick-Connect Spigot Coupler", icon: "\ud83d\udd0c",
+    specs: [["Thread", `${ENG.threadSize} (universal US)`], ["Adapter kit", '\u00be" BSP for international'], ["Material", "Brass + silicone gasket"], ["Flow restriction", "<3%"], ["Install", "<2 min, no tools"]],
+    notes: "Threads onto the spigot. Shower head threads onto the output port. Inline turbine + accumulator tap are internal. A bypass valve preserves full flow if turbine is removed for service."
+  },
+  turbine: {
+    title: "Dual-Nozzle Pelton Micro-Turbine", icon: "\ud83d\udca7",
+    specs: [["Type", "Pelton wheel, POM impeller"], ["Nozzles", "2 (opposed jets for balance)"], ["Efficiency", `${(ENG.turbineEfficiency * 100).toFixed(0)}%`], ["Output", `${ENG.turbineOutput_W}W @ ${ENG.flowRate_LPM} L/min`], ["Generator", "BLDC, neodymium magnets"], ["Pressure drop", "<12 kPa (1.7 PSI)"]],
+    notes: "Dual opposed jets balance radial forces, extending bearing life. The precision-machined POM impeller achieves 48% hydraulic-to-electric efficiency. A buck-boost converter regulates output to the battery charger."
+  },
+  accumulator: {
+    title: "Pressure Accumulator Bladder", icon: "\ud83e\udee7",
+    specs: [["Capacity", `${ENG.accumulatorCapacity_mL} mL`], ["Charge pressure", `${ENG.accumulatorPressure_kPa} kPa (40 PSI)`], ["Bladder material", "EPDM rubber"], ["Fill time", "~15 seconds during shower"], ["Purpose", "Powers spray without a pump"]],
+    notes: "During the shower, tap pressure fills the accumulator bladder. After the shower stops, this stored pressure drives cleaning spray through the venturi injector \u2014 eliminating the need for an electric pump entirely."
+  },
+  battery: {
+    title: "Battery & Power Management", icon: "\ud83d\udd0b",
+    specs: [["Chemistry", `Li-ion ${ENG.batteryCells}`], ["Capacity", `${ENG.batteryCapacity_Wh} Wh (${ENG.batteryVoltage}V)`], ["Charge cycles", `${ENG.chargeCycles}+`], ["Energy per shower", `${energyPerShower.toFixed(2)} Wh`], ["Net per shower", `+${netPerShower.toFixed(2)} Wh surplus`], ["BMS", "Overcharge / overdischarge / thermal"]],
+    notes: `Each ${avgShowerMin}-min shower generates ${energyPerShower.toFixed(2)} Wh. Each cleaning cycle uses only ${energyPerCycle.toFixed(2)} Wh. Net surplus of +${netPerShower.toFixed(2)} Wh per shower means the device can clean after every single use. ${cyclesPerCharge} cycles per full charge.`
+  },
+  reservoir: {
+    title: "Cleaning Agent Reservoir", icon: "\ud83e\uddf4",
+    specs: [["Capacity", `${ENG.reservoirCapacity_mL} mL`], ["Agent", "Citric acid descaler concentrate"], ["Delivery", "Venturi injector (no pump needed)"], ["Mix ratio", "~1:12 agent to water"], ["Refill", "Twist-cap top port"], ["Level sensor", "Capacitive"]],
+    notes: "The venturi injector uses the accumulator's water pressure to create suction that draws concentrate from the reservoir and mixes it inline. No moving parts in the delivery path."
+  },
+  mcu: {
+    title: "Controller & Connectivity", icon: "\ud83d\udce1",
+    specs: [["MCU", ENG.mcuChip], ["BLE", "5.0 LE \u2014 phone app configuration"], ["Matter", "Over Thread \u2014 smart home integration"], ["Compatible", "Apple Home, Google Home, Alexa, SmartThings"], ["OTA updates", "Yes, via BLE"], ["Sensors", "Flow, temperature, reservoir level"]],
+    notes: "Matter over Thread enables native integration with all major smart home platforms \u2014 no hub or cloud account required. The companion app (BLE) handles initial setup and zone configuration."
+  },
+  nozzles: {
+    title: "6-Zone Spray Nozzle Ring", icon: "\ud83d\udd2b",
+    specs: [["Zones", `${ENG.nozzleZones} (60\u00b0 each, full 360\u00b0 coverage)`], ["Nozzle type", "Fan spray, 55\u00b0 cone"], ["Per-zone control", "Individual solenoid valve"], ["Servo tilt", "\u00b120\u00b0 vertical adjustment"], ["Zone disable", "Via app (BLE) or Matter automation"], ["Spray duration", "30s per enabled zone"]],
+    notes: "Each zone has its own solenoid valve and fan nozzle. Zones fire sequentially to maximize pressure per nozzle. Any zone can be disabled via the app \u2014 critical for open shower doors or walk-in entries."
+  },
+  led: {
+    title: "LED Status Ring", icon: "\ud83d\udca1",
+    specs: [["Type", "RGB LED strip, 12 LEDs"], ["Charging", "Slow blue pulse"], ["Cleaning", "Green chase animation"], ["Low reservoir", "Amber blink"], ["Error / low battery", "Red"]],
+    notes: "The LED ring around the base provides at-a-glance status. Fully dimmable and can be disabled via the app for nighttime operation."
+  },
+};
+
+function ZoneMap({ zones, onToggle }) {
+  return (
+    <div style={{ textAlign: "center" }}>
+      <svg viewBox="0 0 340 340" style={{ width: "100%", maxWidth: 320, display: "block", margin: "0 auto" }}>
+        <circle cx="170" cy="170" r="150" fill="#f8fafc" stroke="#e2e8f0" strokeWidth="2" />
+        <circle cx="170" cy="170" r="16" fill="#3b82f6" />
+        <text x="170" y="174" textAnchor="middle" fill="#fff" fontSize="8" fontWeight="700">SB-2</text>
+
+        {zones.map((zone, i) => {
+          const startAngle = (zone.angle - 30 - 90) * Math.PI / 180;
+          const endAngle = (zone.angle + 30 - 90) * Math.PI / 180;
+          const r1 = 30, r2 = 140;
+          const x1s = 170 + r1 * Math.cos(startAngle), y1s = 170 + r1 * Math.sin(startAngle);
+          const x2s = 170 + r2 * Math.cos(startAngle), y2s = 170 + r2 * Math.sin(startAngle);
+          const x1e = 170 + r1 * Math.cos(endAngle), y1e = 170 + r1 * Math.sin(endAngle);
+          const x2e = 170 + r2 * Math.cos(endAngle), y2e = 170 + r2 * Math.sin(endAngle);
+          const path = `M ${x1s} ${y1s} L ${x2s} ${y2s} A ${r2} ${r2} 0 0 1 ${x2e} ${y2e} L ${x1e} ${y1e} A ${r1} ${r1} 0 0 0 ${x1s} ${y1s} Z`;
+
+          const midAngle = (zone.angle - 90) * Math.PI / 180;
+          const labelR = 90;
+          const lx = 170 + labelR * Math.cos(midAngle);
+          const ly = 170 + labelR * Math.sin(midAngle);
+
+          return (
+            <g key={i} onClick={() => onToggle(i)} style={{ cursor: "pointer" }}>
+              <path d={path} fill={zone.enabled ? "#3b82f620" : "#f87171"} stroke={zone.enabled ? "#3b82f6" : "#ef4444"} strokeWidth="2" opacity={zone.enabled ? 0.6 : 0.25} />
+              <text x={lx} y={ly - 6} textAnchor="middle" fill={zone.enabled ? "#1d4ed8" : "#ef4444"} fontSize="10" fontWeight="700">
+                {zone.label}
+              </text>
+              <text x={lx} y={ly + 8} textAnchor="middle" fill={zone.enabled ? "#22c55e" : "#ef4444"} fontSize="9" fontWeight="600">
+                {zone.enabled ? "\u25cf ACTIVE" : "\u25cb DISABLED"}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+      <p style={{ color: "#64748b", fontSize: 12, marginTop: 8 }}>Click any zone to toggle it on/off \u2014 just like the companion app</p>
+    </div>
+  );
+}
+
+const marketData = {
+  tam: "$4.2B (US home cleaning robot market, 2025)",
+  competitors: [
+    "Scrubbing Bubbles Automatic Shower Cleaner \u2014 passive aerosol, no zones, no smart home",
+    "SparkleBot \u2014 Kickstarter, requires wall power, no zone control",
+    "Manual squeegee/spray \u2014 the incumbent 'solution'",
+  ],
+  differentiators: [
+    "Zero external power \u2014 self-charging from shower water flow",
+    "No moving parts for locomotion \u2014 fixed mount, nothing to break",
+    "Per-zone spray control \u2014 disable zones via app or Matter automation",
+    "Native smart home integration \u2014 Apple Home, Google Home, Alexa",
+    "Refillable reservoir \u2014 works with any descaler concentrate",
+  ],
+  targetPrice: "$79\u2013$99 MSRP",
+  cogsEstimate: `~$${totalBOM} BOM (at 10k units)`,
+  margin: `${((1 - totalBOM / 89) * 100).toFixed(0)}% gross margin at $89`,
+};
+
+function ShowerBotDesign() {
+  const [activeComponent, setActiveComponent] = useState(null);
+  const [tab, setTab] = useState("diagram");
+  const [zones, setZones] = useState(defaultZones.map(z => ({ ...z })));
+  const [cycleStep, setCycleStep] = useState(0);
+  const [animating, setAnimating] = useState(false);
+  const timerRef = useRef(null);
+
+  const toggleZone = (i) => {
+    setZones(prev => prev.map((z, idx) => idx === i ? { ...z, enabled: !z.enabled } : z));
+  };
+
+  const startCycleAnimation = () => { setCycleStep(0); setAnimating(true); };
+  useEffect(() => {
+    if (animating) {
+      timerRef.current = setTimeout(() => {
+        if (cycleStep < cycleSteps.length - 1) setCycleStep(s => s + 1);
+        else setAnimating(false);
+      }, 2200);
+    }
+    return () => clearTimeout(timerRef.current);
+  }, [animating, cycleStep]);
+
+  const detail = activeComponent ? componentDetails[activeComponent] : null;
+  const enabledCount = zones.filter(z => z.enabled).length;
+
+  const tabs = [
+    { id: "diagram", label: "\ud83e\udd16 Design" },
+    { id: "zones", label: "\ud83d\udce1 Zone Control" },
+    { id: "cycle", label: "\ud83d\udd04 Clean Cycle" },
+    { id: "power", label: "\u26a1 Power" },
+    { id: "bom", label: "\ud83e\uddfe BOM" },
+    { id: "market", label: "\ud83d\udcca Market" },
+  ];
+
+  return (
+    <div style={{ fontFamily: "'Inter', -apple-system, system-ui, sans-serif", maxWidth: 820, margin: "0 auto", padding: 24, color: "#1e293b" }}>
+      <div style={{ textAlign: "center", marginBottom: 24 }}>
+        <h1 style={{ fontSize: 28, fontWeight: 800, margin: 0, background: "linear-gradient(135deg, #3b82f6, #22d3ee)", WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent" }}>
+          ShowerBot SB-2
+        </h1>
+        <p style={{ color: "#64748b", fontSize: 14, margin: "6px 0 0" }}>
+          Fixed-Mount Self-Charging Shower Spray Cleaner with Zone Control
+        </p>
+        <div style={{ display: "flex", justifyContent: "center", gap: 10, marginTop: 12, flexWrap: "wrap" }}>
+          {[`${ENG.turbineOutput_W}W Turbine`, `${ENG.batteryCapacity_Wh}Wh Battery`, `${ENG.nozzleZones}-Zone Spray`, "BLE + Matter", ENG.ipRating, `${ENG.weight_g}g`].map((b, i) => (
+            <span key={i} style={{ background: "#f1f5f9", color: "#475569", padding: "4px 10px", borderRadius: 20, fontSize: 11, fontWeight: 600 }}>{b}</span>
+          ))}
+        </div>
+      </div>
+
+      <Tabs tabs={tabs} active={tab} onChange={setTab} />
+
+      {tab === "diagram" && (
+        <div>
+          <CrossSection activeComponent={activeComponent} onHover={setActiveComponent} />
+          <div style={{ minHeight: 200, marginTop: 12, padding: 16, background: detail ? "#f8fafc" : "transparent", borderRadius: 12, border: detail ? "1px solid #e2e8f0" : "none", transition: "all 0.2s" }}>
+            {detail ? (
+              <>
+                <h3 style={{ fontSize: 16, fontWeight: 700, margin: "0 0 10px" }}>{detail.icon} {detail.title}</h3>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 24px", marginBottom: 12 }}>
+                  {detail.specs.map(([label, val], i) => (
+                    <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "3px 0", borderBottom: "1px solid #f1f5f9" }}>
+                      <span style={{ color: "#64748b", fontSize: 12 }}>{label}</span>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>{val}</span>
+                    </div>
+                  ))}
+                </div>
+                <p style={{ fontSize: 12, color: "#475569", lineHeight: 1.6, margin: 0 }}>{detail.notes}</p>
+              </>
+            ) : (
+              <p style={{ textAlign: "center", color: "#94a3b8", fontSize: 13, paddingTop: 40 }}>
+                Hover over any component in the diagram to see engineering details
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "zones" && (
+        <div>
+          <h3 style={{ fontSize: 16, fontWeight: 700, margin: "0 0 4px" }}>{"\ud83d\udce1"} Spray Zone Configuration</h3>
+          <p style={{ fontSize: 13, color: "#64748b", margin: "0 0 16px" }}>
+            {enabledCount} of {ENG.nozzleZones} zones active \u00b7 Spray time: ~{enabledCount * 30}s total \u00b7 Configurable via BLE app or Matter automation
+          </p>
+          <ZoneMap zones={zones} onToggle={toggleZone} />
+          <div style={{ marginTop: 20, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <div style={{ padding: 14, background: "#eff6ff", borderRadius: 10, border: "1px solid #bfdbfe" }}>
+              <div style={{ fontSize: 11, color: "#1d4ed8", fontWeight: 700, marginBottom: 6 }}>BLE COMPANION APP</div>
+              <p style={{ margin: 0, fontSize: 12, lineHeight: 1.6 }}>
+                Tap zones to enable/disable. Set cleaning schedule, cooldown timer, rinse preference, and descaler concentration. View battery and reservoir levels.
+              </p>
+            </div>
+            <div style={{ padding: 14, background: "#faf5ff", borderRadius: 10, border: "1px solid #e9d5ff" }}>
+              <div style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, marginBottom: 6 }}>MATTER AUTOMATIONS</div>
+              <p style={{ margin: 0, fontSize: 12, lineHeight: 1.6 }}>
+                "When bathroom door contact sensor opens \u2192 disable Zone 4." Works natively in Apple Home, Google Home, Alexa, SmartThings. No cloud dependency.
+              </p>
+            </div>
+          </div>
+          <div style={{ marginTop: 12, padding: 12, background: "#f0fdf4", borderRadius: 8, border: "1px solid #bbf7d0" }}>
+            <p style={{ margin: 0, fontSize: 12, color: "#166534" }}>
+              <strong>Smart door integration:</strong> A standard Matter-compatible door/window contact sensor ($12) can automatically disable the zone facing the shower opening whenever the door is left open or the curtain is pulled back, and re-enable it when closed.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === "cycle" && (
+        <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
+            <h3 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>Autonomous Cleaning Cycle</h3>
+            <button onClick={startCycleAnimation} style={{
+              background: "#3b82f6", color: "#fff", border: "none", padding: "8px 16px", borderRadius: 8,
+              fontSize: 12, fontWeight: 600, cursor: "pointer",
+            }}>{animating ? "Running..." : "\u25b6 Simulate Cycle"}</button>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {cycleSteps.map((step, i) => {
+              const isActive = animating && cycleStep === i;
+              const isPast = animating && cycleStep > i;
+              return (
+                <div key={i} style={{
+                  display: "flex", gap: 12, alignItems: "flex-start", padding: 12, borderRadius: 10,
+                  background: isActive ? `${step.color}15` : isPast ? "#f0fdf4" : "#f8fafc",
+                  border: isActive ? `2px solid ${step.color}` : "1px solid #e2e8f0",
+                  transition: "all 0.3s", transform: isActive ? "scale(1.02)" : "scale(1)",
+                }}>
+                  <div style={{
+                    width: 32, height: 32, borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center",
+                    background: isPast ? "#22c55e" : isActive ? step.color : "#e2e8f0",
+                    color: isPast || isActive ? "#fff" : "#94a3b8", fontSize: 13, fontWeight: 700, flexShrink: 0,
+                  }}>{isPast ? "\u2713" : i + 1}</div>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontWeight: 700, fontSize: 13 }}>{step.phase}</span>
+                      <span style={{ fontSize: 11, color: "#64748b", fontFamily: "monospace" }}>{step.duration}</span>
+                    </div>
+                    <p style={{ margin: "4px 0 0", fontSize: 12, color: "#475569", lineHeight: 1.5 }}>{step.desc}</p>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ marginTop: 16, padding: 12, background: "#fffbeb", borderRadius: 8, border: "1px solid #fde68a" }}>
+            <p style={{ margin: 0, fontSize: 12, color: "#92400e" }}>
+              <strong>Total cycle:</strong> ~{ENG.cleaningDuration_min} min active + 3 min dwell.
+              Energy: {energyPerCycle.toFixed(2)} Wh \u2014 well under the {energyPerShower.toFixed(2)} Wh generated per shower.
+              Net surplus: +{netPerShower.toFixed(2)} Wh every shower.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === "power" && (
+        <div>
+          <h3 style={{ fontSize: 16, fontWeight: 700, margin: "0 0 16px" }}>{"\u26a1"} Power Budget</h3>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ borderBottom: "2px solid #e2e8f0" }}>
+                <th style={{ textAlign: "left", padding: "8px 12px", color: "#64748b", fontWeight: 600 }}>Subsystem</th>
+                <th style={{ textAlign: "right", padding: "8px 12px", color: "#64748b", fontWeight: 600 }}>Active (W)</th>
+                <th style={{ textAlign: "right", padding: "8px 12px", color: "#64748b", fontWeight: 600 }}>Sleep (W)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {powerBudget.map((row, i) => (
+                <tr key={i} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                  <td style={{ padding: "6px 12px" }}>{row.subsystem}{row.note ? ` (${row.note})` : ""}</td>
+                  <td style={{ padding: "6px 12px", textAlign: "right", fontFamily: "monospace" }}>{row.active.toFixed(2)}</td>
+                  <td style={{ padding: "6px 12px", textAlign: "right", fontFamily: "monospace", color: "#94a3b8" }}>{row.sleep < 0.001 ? "<0.001" : row.sleep.toFixed(3)}</td>
+                </tr>
+              ))}
+              <tr style={{ borderTop: "2px solid #1e293b", fontWeight: 700 }}>
+                <td style={{ padding: "8px 12px" }}>TOTAL</td>
+                <td style={{ padding: "8px 12px", textAlign: "right", fontFamily: "monospace" }}>{totalActive.toFixed(2)}</td>
+                <td style={{ padding: "8px 12px", textAlign: "right", fontFamily: "monospace" }}>{totalSleep < 0.001 ? "<0.001" : totalSleep.toFixed(3)}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div style={{ marginTop: 20, display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <div style={{ padding: 16, background: "#eff6ff", borderRadius: 10 }}>
+              <div style={{ fontSize: 11, color: "#3b82f6", fontWeight: 600, marginBottom: 4 }}>GENERATED</div>
+              <div style={{ fontSize: 22, fontWeight: 800 }}>{energyPerShower.toFixed(2)} Wh</div>
+              <div style={{ fontSize: 11, color: "#64748b" }}>per {avgShowerMin}-min shower</div>
+            </div>
+            <div style={{ padding: 16, background: "#fef3c7", borderRadius: 10 }}>
+              <div style={{ fontSize: 11, color: "#d97706", fontWeight: 600, marginBottom: 4 }}>CONSUMED</div>
+              <div style={{ fontSize: 22, fontWeight: 800 }}>{energyPerCycle.toFixed(2)} Wh</div>
+              <div style={{ fontSize: 11, color: "#64748b" }}>per cleaning cycle</div>
+            </div>
+            <div style={{ padding: 16, background: "#f0fdf4", borderRadius: 10 }}>
+              <div style={{ fontSize: 11, color: "#16a34a", fontWeight: 600, marginBottom: 4 }}>NET SURPLUS</div>
+              <div style={{ fontSize: 22, fontWeight: 800, color: "#16a34a" }}>+{netPerShower.toFixed(2)} Wh</div>
+              <div style={{ fontSize: 11, color: "#64748b" }}>per shower \u2713</div>
+            </div>
+          </div>
+          <div style={{ marginTop: 16, padding: 12, background: "#f0fdf4", borderRadius: 8, border: "1px solid #bbf7d0" }}>
+            <p style={{ margin: 0, fontSize: 12, color: "#166534" }}>
+              <strong>Energy-positive after every shower.</strong> The pressure accumulator eliminates the pump (was 3.5W). No drive motors needed. Total active draw is just {totalActive.toFixed(1)}W. The device cleans after every single shower with a +{netPerShower.toFixed(2)} Wh surplus. Battery buffer holds {cyclesPerCharge} cycles.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === "bom" && (
+        <div>
+          <h3 style={{ fontSize: 16, fontWeight: 700, margin: "0 0 16px" }}>{"\ud83e\uddfe"} Bill of Materials (10k unit pricing)</h3>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ borderBottom: "2px solid #e2e8f0" }}>
+                <th style={{ textAlign: "left", padding: "8px 12px", color: "#64748b", fontWeight: 600 }}>Component</th>
+                <th style={{ textAlign: "center", padding: "8px 12px", color: "#64748b", fontWeight: 600 }}>Qty</th>
+                <th style={{ textAlign: "right", padding: "8px 12px", color: "#64748b", fontWeight: 600 }}>Est.</th>
+              </tr>
+            </thead>
+            <tbody>
+              {bom.map((row, i) => (
+                <tr key={i} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                  <td style={{ padding: "6px 12px" }}>{row.item}</td>
+                  <td style={{ padding: "6px 12px", textAlign: "center" }}>{row.qty}</td>
+                  <td style={{ padding: "6px 12px", textAlign: "right", fontFamily: "monospace" }}>{row.est}</td>
+                </tr>
+              ))}
+              <tr style={{ borderTop: "2px solid #1e293b", fontWeight: 700 }}>
+                <td style={{ padding: "8px 12px" }}>TOTAL BOM</td>
+                <td></td>
+                <td style={{ padding: "8px 12px", textAlign: "right", fontFamily: "monospace" }}>${totalBOM}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div style={{ marginTop: 16, display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12 }}>
+            <div style={{ padding: 14, background: "#f8fafc", borderRadius: 10, textAlign: "center" }}>
+              <div style={{ fontSize: 11, color: "#64748b", fontWeight: 600 }}>BOM</div>
+              <div style={{ fontSize: 20, fontWeight: 800 }}>${totalBOM}</div>
+            </div>
+            <div style={{ padding: 14, background: "#eff6ff", borderRadius: 10, textAlign: "center" }}>
+              <div style={{ fontSize: 11, color: "#3b82f6", fontWeight: 600 }}>MSRP</div>
+              <div style={{ fontSize: 20, fontWeight: 800, color: "#1d4ed8" }}>{marketData.targetPrice}</div>
+            </div>
+            <div style={{ padding: 14, background: "#f0fdf4", borderRadius: 10, textAlign: "center" }}>
+              <div style={{ fontSize: 11, color: "#16a34a", fontWeight: 600 }}>GROSS MARGIN</div>
+              <div style={{ fontSize: 20, fontWeight: 800, color: "#166534" }}>{marketData.margin.split(" ")[0]}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "market" && (
+        <div>
+          <h3 style={{ fontSize: 16, fontWeight: 700, margin: "0 0 16px" }}>{"\ud83d\udcca"} Market Positioning</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div style={{ padding: 16, background: "#f8fafc", borderRadius: 12, border: "1px solid #e2e8f0" }}>
+              <div style={{ fontSize: 12, color: "#3b82f6", fontWeight: 700, marginBottom: 8 }}>TAM</div>
+              <p style={{ margin: 0, fontSize: 13 }}>{marketData.tam}</p>
+            </div>
+            <div style={{ padding: 16, background: "#f8fafc", borderRadius: 12, border: "1px solid #e2e8f0" }}>
+              <div style={{ fontSize: 12, color: "#3b82f6", fontWeight: 700, marginBottom: 8 }}>PRICING</div>
+              <p style={{ margin: 0, fontSize: 13 }}>{marketData.targetPrice}</p>
+              <p style={{ margin: "4px 0 0", fontSize: 11, color: "#64748b" }}>{marketData.cogsEstimate}</p>
+            </div>
+          </div>
+          <div style={{ marginTop: 16, padding: 16, background: "#eff6ff", borderRadius: 12, border: "1px solid #bfdbfe" }}>
+            <div style={{ fontSize: 12, color: "#1d4ed8", fontWeight: 700, marginBottom: 10 }}>KEY DIFFERENTIATORS</div>
+            {marketData.differentiators.map((d, i) => (
+              <div key={i} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 6 }}>
+                <span style={{ color: "#22c55e", fontWeight: 700, fontSize: 14 }}>{"\u2713"}</span>
+                <span style={{ fontSize: 13 }}>{d}</span>
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 16, padding: 16, background: "#fff7ed", borderRadius: 12, border: "1px solid #fed7aa" }}>
+            <div style={{ fontSize: 12, color: "#c2410c", fontWeight: 700, marginBottom: 10 }}>COMPETITIVE LANDSCAPE</div>
+            {marketData.competitors.map((c, i) => (
+              <div key={i} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 4 }}>
+                <span style={{ color: "#f97316", fontSize: 12 }}>{"\u25cf"}</span>
+                <span style={{ fontSize: 13 }}>{c}</span>
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 16, padding: 16, background: "#faf5ff", borderRadius: 12, border: "1px solid #e9d5ff" }}>
+            <div style={{ fontSize: 12, color: "#7c3aed", fontWeight: 700, marginBottom: 10 }}>GO-TO-MARKET</div>
+            <p style={{ fontSize: 13, margin: 0, lineHeight: 1.7 }}>
+              Kickstarter launch at $59 early-bird (target: 8,000 units). Post-launch DTC + Amazon at $89\u201399.
+              Descaler refill pods ($6/3-pack, ~6 week supply) drive recurring revenue.
+              Matter certification unlocks co-marketing with Apple Home, Google Home, and SmartThings.
+              Year 2: SB-2 Pro with app-controlled servo nozzle tilt, usage analytics, and multi-unit sync for large showers.
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div style={{ marginTop: 24, textAlign: "center", color: "#94a3b8", fontSize: 11, borderTop: "1px solid #e2e8f0", paddingTop: 12 }}>
+        ShowerBot SB-2 \u2014 Fixed-Mount Design \u00b7 Heritage Associates \u00b7 April 2026
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<ShowerBotDesign />);
+  </script>
+</body>
+</html>
